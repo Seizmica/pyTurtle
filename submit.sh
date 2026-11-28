@@ -1,38 +1,44 @@
 #!/usr/bin/env bash
-# Submit one job to YARN in cluster mode.
+# Submit one job to YARN in client mode.
 #
 #   ./submit.sh customer prod 2026-09-25
 #   ./submit.sh customer dev  2026-09-25 --dry-run
-#   ./submit.sh customer prod                 # run date = today, on the driver
+#   ./submit.sh customer prod                 # run date = today, on this machine
 #   ./submit.sh customer dev  --dry-run
 #
-# Cluster mode runs the driver on a cluster node, so the submitting machine
-# needs only spark-submit and a JRE — no PySpark, and no Python newer than
-# whatever it happens to have.
+# Client mode runs the driver HERE, on the submitting machine, with only the
+# executors on the cluster. So this machine needs a Python PySpark can run on
+# (DRIVER_PYTHON, checked below before anything is submitted), the driver's
+# output lands in this terminal, and the job dies if this session does -- run it
+# under the scheduler, nohup or screen, not an SSH session that may drop.
 #
 # Optional environment:
 #   YARN_QUEUE  DRIVER_MEMORY  EXECUTOR_MEMORY  EXECUTOR_CORES  NUM_EXECUTORS
+#   DRIVER_PYTHON        interpreter for the driver on this machine (default
+#                        python3); must import the pyspark under SPARK_HOME
+#   CLUSTER_PYTHON       interpreter for the executors, e.g. /usr/bin/python3.11;
+#                        same minor version as DRIVER_PYTHON
 #   SPARK_JARS           jar paths to ship, comma-separated (local or hdfs://)
 #   JARS_DIR             a directory whose *.jar files are all shipped
 #   SPARK_PACKAGES       resolve jars from Maven instead, e.g.
-#                        io.delta:delta-spark_2.12:3.2.0 -- prefer SPARK_JARS in
-#                        cluster mode, where Ivy resolution runs in the driver
-#                        container and stalls there if it cannot reach a mirror
+#                        io.delta:delta-spark_2.12:3.2.0 -- Ivy resolves them on
+#                        this machine, which needs to reach a mirror
 #   KEYTAB / PRINCIPAL   let the driver renew its own Kerberos tickets
-#   SPARK_FILES          extra files to ship, comma-separated (hive-site.xml,
-#                        log4j2.properties, ...); each lands in the container
-#                        working directory and is referred to by basename
+#   SPARK_FILES          extra files for the executors, comma-separated
+#                        (log4j2.properties, ...); each lands in the executor
+#                        working directory under its basename. The driver reads
+#                        its own config on this machine: hive-site.xml belongs
+#                        in $SPARK_CONF_DIR, not here
 #   DRIVER_JAVA_OPTIONS    -D flags for the driver JVM (do not pass
 #                          --driver-java-options yourself; it is the same
 #                          setting and would replace, not extend, this)
 #   EXECUTOR_JAVA_OPTIONS  -D flags for the executor JVMs
-#   CLUSTER_PYTHON       interpreter for the driver and executors, e.g.
-#                        /usr/bin/python3.11 (must be 3.8+ for PySpark 3.5)
 #   VERBOSE              print the resolved spark-submit configuration
-#   TRUSTSTORE           a cacerts file to ship and trust (see below)
+#   TRUSTSTORE           a cacerts file to trust on both sides (see below)
 #   TRUSTSTORE_PASSWORD  only if it is not the JDK default
 set -euo pipefail
 cd "$(dirname "$0")"
+REPO="$(pwd)"
 
 JOB="${1:?usage: submit.sh <job> <env> [run-date] [extra job args]}"
 ENV="${2:?usage: submit.sh <job> <env> [run-date] [extra job args]}"
@@ -40,7 +46,7 @@ shift 2
 
 # The run date is optional. The third argument counts as one only when it looks
 # like a date, so `submit.sh customer dev --dry-run` still works. Left out, the
-# job defaults to today's date on the driver.
+# job defaults to today's date on this machine's clock.
 RUN_DATE_ARGS=()
 if [[ "${1:-}" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
   RUN_DATE_ARGS=(--run-date "$1")
@@ -51,25 +57,41 @@ fi
 [ -f ".env.${ENV}" ] || { echo "no such environment: .env.${ENV}" >&2; exit 2; }
 
 command -v zip >/dev/null || { echo "zip is required to bundle util/ and jobs/" >&2; exit 2; }
+SPARK_HOME="${SPARK_HOME:?set SPARK_HOME to the Spark client matching the cluster}"
 
-# The driver imports util/ from this archive. Both packages carry an
-# __init__.py because zipimport cannot load PEP 420 namespace packages.
+# The driver runs on this machine, so its Python must be one PySpark supports
+# (3.8+ for PySpark 3.5). Left unset, spark-submit launches whatever "python3"
+# is -- on a gateway pinned to 3.6 that dies importing pyspark. Checking the
+# import here, against this SPARK_HOME's own pyspark, fails before any YARN
+# resources are requested and says why.
+DRIVER_PY="${DRIVER_PYTHON:-python3}"
+command -v "$DRIVER_PY" >/dev/null || { echo "DRIVER_PYTHON not found: $DRIVER_PY" >&2; exit 2; }
+SPARK_PYTHONPATH="${SPARK_HOME}/python"
+for PY4J in "${SPARK_HOME}"/python/lib/py4j-*.zip; do
+  [ -f "$PY4J" ] && SPARK_PYTHONPATH="${SPARK_PYTHONPATH}:${PY4J}"
+done
+if ! PYTHONPATH="$SPARK_PYTHONPATH" "$DRIVER_PY" -c "import pyspark" >/dev/null 2>&1; then
+  echo "DRIVER_PYTHON ($DRIVER_PY, $("$DRIVER_PY" -V 2>&1)) cannot import the pyspark" \
+    "under $SPARK_HOME -- set DRIVER_PYTHON to a newer interpreter" >&2
+  exit 2
+fi
+
+# The driver imports util/ and jobs/ from this archive, and the executors need
+# it for anything the job ships to them. Both packages carry an __init__.py
+# because zipimport cannot load PEP 420 namespace packages.
 BUNDLE="$(mktemp -d)/etl.zip"
 zip -qr "$BUNDLE" util jobs -x '*__pycache__*' '*.pyc'
 
 # --files takes ONE comma-separated list; a second --files flag would replace
-# this one rather than add to it. Every entry is localized into the container
-# working directory, so anything referring to one uses its basename — never the
-# submitting machine's path, which does not exist on the cluster node.
-FILES=".env.${ENV}"
+# this one rather than add to it. In client mode it reaches the executors only:
+# each entry lands in their working directory under its basename.
+FILES=""
 EXTRA=()
 
 _add_file() {
-  FILES="${FILES},$1"
+  if [ -z "$FILES" ]; then FILES="$1"; else FILES="${FILES},$1"; fi
 }
 
-# Config the cluster does not already provide: hive-site.xml when the metastore
-# is not on the AM classpath, a log4j2.properties, a krb5.conf.
 if [ -n "${SPARK_FILES:-}" ]; then
   IFS=',' read -r -a FILE_ENTRIES <<< "$SPARK_FILES"
   for FILE in "${FILE_ENTRIES[@]}"; do
@@ -103,15 +125,21 @@ _append_opt() {
 if [ -n "${TRUSTSTORE:-}" ]; then
   [ -f "$TRUSTSTORE" ] || { echo "TRUSTSTORE not found: $TRUSTSTORE" >&2; exit 2; }
   _add_file "$TRUSTSTORE"
-  TLS_OPTS="-Djavax.net.ssl.trustStore=$(basename "$TRUSTSTORE")"
+  STORE_DIR="$(cd "$(dirname "$TRUSTSTORE")" && pwd -P)"
+  STORE_NAME="$(basename "$TRUSTSTORE")"
+  PASSWORD_OPT=""
   if [ -n "${TRUSTSTORE_PASSWORD:-}" ]; then
-    TLS_OPTS="${TLS_OPTS} -Djavax.net.ssl.trustStorePassword=${TRUSTSTORE_PASSWORD}"
+    PASSWORD_OPT=" -Djavax.net.ssl.trustStorePassword=${TRUSTSTORE_PASSWORD}"
   fi
   # Both sides need it: the driver for metastore and object-store calls, the
-  # executors for the reads and writes they do themselves.
-  _append_opt DRIVER_OPTS "$TLS_OPTS"
-  _append_opt EXECUTOR_OPTS "$TLS_OPTS"
+  # executors for the reads and writes they do themselves. The driver reads the
+  # file where it is, by absolute path; the executors get the shipped copy in
+  # their working directory, by basename.
+  _append_opt DRIVER_OPTS "-Djavax.net.ssl.trustStore=${STORE_DIR}/${STORE_NAME}${PASSWORD_OPT}"
+  _append_opt EXECUTOR_OPTS "-Djavax.net.ssl.trustStore=${STORE_NAME}${PASSWORD_OPT}"
 fi
+
+[ -n "$FILES" ] && EXTRA+=(--files "$FILES")
 
 # A SPARK_CONF.spark.*.extraJavaOptions key in the .env file is applied by
 # build_spark through builder.config(), which beats anything passed here -- so
@@ -140,7 +168,7 @@ fi
 
 if [ -n "${SPARK_JARS:-}" ]; then
   # Split the caller's list so a typo fails here rather than as a
-  # ClassNotFoundException once the driver is already running on the cluster.
+  # ClassNotFoundException once the job is already running.
   IFS=',' read -r -a JAR_ENTRIES <<< "$SPARK_JARS"
   for JAR in "${JAR_ENTRIES[@]}"; do
     [ -n "$JAR" ] || continue
@@ -152,51 +180,45 @@ if [ -n "${SPARK_JARS:-}" ]; then
   done
 fi
 
-# In cluster mode --jars reaches the driver and the executors both, which is
-# what Delta needs: build_spark sets spark.sql.extensions and the catalog, but
-# the classes behind them have to be on the classpath.
+# --jars reaches the driver and the executors both, which is what Delta needs:
+# build_spark sets spark.sql.extensions and the catalog, but the classes behind
+# them have to be on the classpath.
 [ -n "$JARS" ] && EXTRA+=(--jars "$JARS")
 
 [ -n "${SPARK_PACKAGES:-}" ] && EXTRA+=(--packages "$SPARK_PACKAGES")
 
-# The interpreter the driver and executors run. Unset, YARN launches whatever
-# "python3" resolves to on the node, which on an older distribution can be 3.6
-# -- and PySpark 3.5 requires 3.8+, so the driver dies importing pyspark before
-# main() runs: no log line, no failure report, just exit 1 and an AM that gave
-# up waiting for a SparkContext. Both sides must be the same minor version.
-if [ -n "${CLUSTER_PYTHON:-}" ]; then
-  EXTRA+=(--conf "spark.yarn.appMasterEnv.PYSPARK_PYTHON=${CLUSTER_PYTHON}")
-  EXTRA+=(--conf "spark.executorEnv.PYSPARK_PYTHON=${CLUSTER_PYTHON}")
-fi
+# The executors' interpreter. Unset, YARN launches whatever "python3" resolves
+# to on the node, which on an older distribution can be 3.6. It must be the
+# same minor version as DRIVER_PYTHON, or PySpark refuses to run the tasks.
+[ -n "${CLUSTER_PYTHON:-}" ] && EXTRA+=(--conf "spark.executorEnv.PYSPARK_PYTHON=${CLUSTER_PYTHON}")
 
-# Prints the fully resolved configuration to this terminal before submitting,
-# which is the only diagnostic available when container logs are out of reach.
+# Prints the fully resolved configuration to this terminal before submitting.
 [ -n "${VERBOSE:-}" ] && EXTRA+=(--verbose)
 
 if [ -n "${KEYTAB:-}" ]; then
   EXTRA+=(--keytab "$KEYTAB" --principal "${PRINCIPAL:?PRINCIPAL is required with KEYTAB}")
 fi
 
-# ETL_CONFIG_ROOT points the config loader at the working directory where
-# --files delivers .env.<env>: inside the zip the source tree is not a real
-# directory, so the default repo-relative lookup misses.
+# The driver is a child of this process, so plain environment variables reach it.
 #
-# SPARK_MASTER is overridden for the same reason .env.dev can keep local[*] for
-# local runs: build_spark calls builder.master() unconditionally, which would
-# replace the master spark-submit set. A local master in the AM container
-# builds a SparkContext that never registers with the ApplicationMaster, and
-# YARN fails the app with exit code 13. The process environment beats a
-# declared .env key, so passing it here is enough.
-exec "${SPARK_HOME:?set SPARK_HOME to the Spark client matching the cluster}/bin/spark-submit" \
+# ETL_CONFIG_ROOT points the config loader at this checkout: util/ is imported
+# from the zip, where the default repo-relative lookup would look inside the
+# archive and miss .env.<env>.
+#
+# SPARK_MASTER is overridden so .env.dev can keep local[*] for local runs:
+# build_spark calls builder.master() unconditionally, which would replace the
+# master spark-submit set and quietly run the whole job on this machine. The
+# process environment beats a declared .env key, so exporting it is enough.
+export PYSPARK_DRIVER_PYTHON="$DRIVER_PY"
+export ETL_CONFIG_ROOT="$REPO"
+export SPARK_MASTER="${SPARK_MASTER_URL:-yarn}"
+
+exec "${SPARK_HOME}/bin/spark-submit" \
   --master "${SPARK_MASTER_URL:-yarn}" \
-  --deploy-mode cluster \
+  --deploy-mode client \
   --name "${JOB}-${ENV}" \
   --queue "${YARN_QUEUE:-default}" \
   --py-files "$BUNDLE" \
-  --files "$FILES" \
-  --conf spark.yarn.appMasterEnv.ETL_CONFIG_ROOT=. \
-  --conf "spark.yarn.appMasterEnv.SPARK_MASTER=${SPARK_MASTER_URL:-yarn}" \
-  --conf spark.yarn.submit.waitAppCompletion=true \
   --driver-memory "${DRIVER_MEMORY:-2g}" \
   --executor-memory "${EXECUTOR_MEMORY:-4g}" \
   --executor-cores "${EXECUTOR_CORES:-2}" \

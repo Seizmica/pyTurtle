@@ -135,11 +135,10 @@ def env_file(environment: "str", root: "Path | None" = None) -> "Path":
 
     An explicit ``root`` wins, then ``ETL_CONFIG_ROOT``, then the repo tree.
 
-    The env var exists for ``spark-submit``: in cluster mode the source tree is
-    shipped as a zip on ``sys.path``, so ``REPO_ROOT`` resolves to the archive
-    itself rather than a real directory, while ``--files .env.<env>`` delivers
-    the file to the container working directory. Setting
-    ``spark.yarn.appMasterEnv.ETL_CONFIG_ROOT=.`` points the lookup there.
+    The env var exists for ``spark-submit``: the driver imports the source tree
+    from a ``--py-files`` zip, so ``REPO_ROOT`` resolves to the archive itself
+    rather than a real directory. ``submit.sh`` (client mode) exports
+    ``ETL_CONFIG_ROOT`` as the checkout it runs from, where ``.env.<env>`` is.
     """
     if root is None:
         override = os.environ.get("ETL_CONFIG_ROOT")

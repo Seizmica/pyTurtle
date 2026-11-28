@@ -30,8 +30,8 @@ packages, which is why there is no `__init__.py` anywhere and why `-m` is used
 instead of `python jobs/customer.py`.
 
 `--run-date` is optional: left out, it defaults to today's calendar date
-(`yyyy-MM-dd`) on the driver's clock — under `--deploy-mode cluster`, the
-cluster node's timezone. Pass it explicitly for reruns and backfills, so a
+(`yyyy-MM-dd`) on the driver's clock. `submit.sh` runs the driver in client
+mode, so that is the submitting machine's timezone. Pass it explicitly for reruns and backfills, so a
 rerun the next morning does not write the next day's partition instead.
 
 `--env` is required unless `APP_ENV` is set. `--dry-run` reads the inputs, runs
@@ -308,8 +308,11 @@ pytest tests -q
 
 The code stays **Python 3.6 compatible**, because the machine that submits jobs
 is pinned to 3.6. Loading a `.env`, validating a job and the non-Spark tests all
-run there. The Spark job itself runs on the cluster's interpreter (set
-`CLUSTER_PYTHON`), since PySpark 3.4+ needs 3.7+. In practice that means no
+run there. The Spark job itself needs a newer interpreter, since PySpark 3.4+
+needs 3.7+. `submit.sh` submits in **client mode**, so the driver runs on the
+submitting machine under `DRIVER_PYTHON` and the executors run on the cluster
+under `CLUSTER_PYTHON`. Both must be the same minor version, and `submit.sh`
+refuses to submit if `DRIVER_PYTHON` cannot import pyspark. In practice that means no
 `from __future__ import annotations`, no `dataclasses`, and quoted signature
 annotations. `tests/test_py36_compat.py` fails the build if any of that slips.
 
