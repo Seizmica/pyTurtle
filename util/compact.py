@@ -51,6 +51,7 @@ from util.runner import (
     Job,
     Output,
     StageFailure,
+    _delete,
     _fs,
     _is_hidden,
     _key,
@@ -180,12 +181,6 @@ def _data_files(spark: "SparkSession", directory: "str", fmt: "str") -> "list[tu
         for status in fs.listStatus(jpath)
         if status.isFile() and is_data_file(str(status.getPath().getName()), fmt)
     )
-
-
-def _delete(spark: "SparkSession", path: "str") -> "None":
-    _, fs, jpath = _fs(spark, path)
-    if fs.exists(jpath) and not fs.delete(jpath, True):
-        raise OSError(f"could not delete {path}")
 
 
 def _qualified(spark: "SparkSession", path: "str") -> "str":

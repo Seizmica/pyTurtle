@@ -87,6 +87,57 @@ def test_coalesce_does_not_apply_to_merge():
         _job(outputs=_out(mode="merge", format="delta", merge_keys=["id"], coalesce=2)).validate()
 
 
+@pytest.mark.parametrize("value", [None, 50, 0.5, 128.0])
+def test_target_file_mb_accepts_a_positive_number_or_none(value):
+    _job(outputs=_out(target_file_mb=value)).validate()
+
+
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        ({"target_file_mb": 0}, "must be positive"),
+        ({"target_file_mb": -5}, "must be positive"),
+        ({"target_file_mb": True}, "must be a number"),
+        ({"target_file_mb": "50"}, "must be a number"),
+        ({"target_file_mb": 50, "coalesce": 4}, "not both"),
+        (
+            {"target_file_mb": 50, "options": {"maxRecordsPerFile": "1000"}},
+            "sets maxRecordsPerFile itself",
+        ),
+        (
+            {"target_file_mb": 50, "mode": "merge", "format": "delta", "merge_keys": ["id"]},
+            "does not apply to mode 'merge'",
+        ),
+    ],
+)
+def test_target_file_mb_rejects_anything_else(overrides, message):
+    with pytest.raises(ConfigError, match=message):
+        _job(outputs=_out(**overrides)).validate()
+
+
+MB = 2**20
+
+
+def test_size_files_splits_the_output_into_files_under_the_target():
+    from util.runner import SIZING_FILL, size_files
+
+    # 10M rows at 100 bytes is ~954 MB; at 128 MB x 0.9 that is 9 files.
+    partitions, max_records = size_files(10_000_000, 100.0, 128)
+
+    assert partitions == 9
+    assert max_records == int(128 * MB * SIZING_FILL // 100)
+    # A full file stays under the target.
+    assert max_records * 100.0 <= 128 * MB
+
+
+def test_size_files_never_asks_for_zero_of_anything():
+    from util.runner import size_files
+
+    assert size_files(1, 10.0, 128) == (1, int(128 * MB * 0.9 // 10))
+    # A single row wider than the target still gets a file of its own.
+    assert size_files(5, 500 * MB, 128) == (22, 1)
+
+
 def test_unknown_mode_is_rejected():
     with pytest.raises(ConfigError, match="mode must be"):
         _job(outputs=_out(mode="upsert")).validate()

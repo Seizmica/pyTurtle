@@ -13,7 +13,7 @@ pyspark = pytest.importorskip("pyspark")
 from pyspark.sql import SparkSession
 
 from util.config import Settings
-from util.runner import Job, Output, _key, build_spark, run, write
+from util.runner import Job, Output, _key, build_spark, plan_sizing, run, write
 
 RUN_DATE = "2026-06-28"
 
@@ -253,6 +253,109 @@ def test_run_writes_a_coalesced_output_with_a_correct_manifest(settings, spark):
     doc = _manifest(settings)
     assert len(doc["shards"]) == 1
     assert doc["row_count"] == 2
+
+
+# --- target_file_mb ------------------------------------------------------
+
+TARGET_MB = 1
+
+
+def _wide(spark, rows=100_000):
+    """Rows of one width (a sha256 hex string), so a sample measures them all.
+
+    Left in a single partition, so any split into several files is the
+    per-file row cap at work rather than the input's own layout.
+    """
+    return (
+        spark.range(rows)
+        .selectExpr(
+            "id AS customer_id",
+            "sha2(CAST(id AS STRING), 256) AS token",
+            f"'{RUN_DATE}' AS run_date",
+        )
+        .coalesce(1)
+        .cache()
+    )
+
+
+def _sized_out(tmp_path, **overrides):
+    return _parquet_out(
+        **{"path": str(tmp_path), "manifest": False, "target_file_mb": TARGET_MB, **overrides}
+    )
+
+
+def test_a_first_run_is_sized_from_a_sample_and_stays_under_the_target(spark, tmp_path):
+    df = _wide(spark)
+    output = _sized_out(tmp_path)
+
+    sizing = plan_sizing(spark, df, output, str(tmp_path), df.count())
+    write(df, output, str(tmp_path), sizing)
+
+    assert sizing.source == "a sample of 10000 rows"
+    files = _files(tmp_path / f"run_date={RUN_DATE}", ".parquet")
+    assert len(files) > 1
+    assert all(p.stat().st_size <= TARGET_MB * 2**20 for p in files)
+    assert spark.read.parquet(str(tmp_path)).count() == df.count()
+    assert not (tmp_path / "_sizing").exists()
+
+
+def test_a_later_run_is_sized_from_the_files_already_there(spark, tmp_path):
+    df = _wide(spark)
+    output = _sized_out(tmp_path)
+    write(df, output, str(tmp_path), plan_sizing(spark, df, output, str(tmp_path), df.count()))
+
+    again = plan_sizing(spark, df, output, str(tmp_path), df.count())
+
+    assert again.source.startswith("files in ")
+    assert again.partitions > 1
+
+
+def test_a_manifest_is_preferred_to_listing_files(spark, tmp_path):
+    partition = tmp_path / f"run_date={RUN_DATE}"
+    partition.mkdir()
+    shards = [{"size_bytes": 1500, "row_count": 10}, {"size_bytes": 500, "row_count": 10}]
+    (partition / "manifest.json").write_text(json.dumps({"shards": shards}), encoding="utf-8")
+
+    sizing = plan_sizing(spark, _wide(spark, 10), _sized_out(tmp_path), str(tmp_path), 10)
+
+    assert sizing.source == f"manifest in {tmp_path}/run_date={RUN_DATE}"
+    assert sizing.bytes_per_row == 100.0
+
+
+def test_csv_is_sized_from_a_sample_and_stays_under_the_target(spark, tmp_path):
+    df = _wide(spark)
+    output = _sized_out(tmp_path, format="csv", options={"header": "true"})
+
+    sizing = plan_sizing(spark, df, output, str(tmp_path), df.count())
+    write(df, output, str(tmp_path), sizing)
+
+    assert sizing.source == "a sample of 10000 rows"
+    files = _files(tmp_path / f"run_date={RUN_DATE}", ".csv")
+    assert len(files) > 1
+    assert all(p.stat().st_size <= TARGET_MB * 2**20 for p in files)
+
+
+def test_a_dry_run_never_writes_a_sample(spark, tmp_path):
+    df = _wide(spark, 100)
+
+    sizing = plan_sizing(spark, df, _sized_out(tmp_path), str(tmp_path), 100, allow_sample=False)
+
+    assert sizing is None
+    assert not tmp_path.joinpath("_sizing").exists()
+
+
+def test_an_empty_result_is_a_single_file(spark, tmp_path):
+    sizing = plan_sizing(spark, _wide(spark, 0), _sized_out(tmp_path), str(tmp_path), 0)
+
+    assert (sizing.partitions, sizing.max_records) == (1, None)
+
+
+def test_run_records_how_each_output_was_sized(settings, spark):
+    metrics = run(_job(outputs=[_parquet_out(target_file_mb=64)]), settings, RUN_DATE, spark=spark)
+
+    sized = metrics["sizing"][metrics["targets"][0]]
+    assert sized["estimated_from"] == "a sample of 2 rows"
+    assert sized["coalesce"] == 1
 
 
 def test_csv_output_is_partitioned_like_parquet(settings, spark):

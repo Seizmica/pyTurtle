@@ -162,6 +162,7 @@ one — Spark writes csv without a header by default.
 | `options` | `{}` | Writer options for that format |
 | `manifest` | `False` | Write `manifest.json` per partition |
 | `coalesce` | `None` | Coalesce to this many partitions before writing — at most this many files per partition directory. Not for `mode="merge"` |
+| `target_file_mb` | `None` | Size files to about this many MB; the coalesce count is worked out each run. Instead of `coalesce`; not for `mode="merge"` |
 
 `coalesce` is the cheap fix for small files: it merges the result's partitions
 without a shuffle, so each partition directory gets at most `coalesce` files
@@ -179,6 +180,37 @@ outputs=[
 Fewer partitions means fewer tasks doing the write, so size it to the data:
 roughly `output size / 128 MB`. It can only reduce the count, never raise it.
 For evenly sized files at a fixed target, use `jobs/compact.py` after the run.
+
+### Sizing files by target size
+
+`target_file_mb` works the count out for you, each run, instead of a fixed
+`coalesce`:
+
+```python
+Output(path="${CURATED_ROOT}/customer/", partition_by=["run_date"], target_file_mb=128)
+```
+
+Before the write, the runner estimates **bytes per row on disk** from the first
+of these that exists:
+
+1. the newest earlier partition's `manifest.json` (sizes and row counts, free);
+2. that partition's parquet files (sizes from the listing, rows from the
+   footers, so no scan; csv skips this step);
+3. a sample of 10,000 rows written under `<output>/_sizing/` and deleted.
+
+From that and the run's row count it sets `coalesce = ceil(bytes / (target ×
+0.9))` and `maxRecordsPerFile` to one file's worth of rows. The second matters:
+`coalesce` merges partitions without balancing them, so the row cap splits any
+that would overfill. The decision is logged and recorded under
+`metrics["sizing"]`.
+
+- It is an estimate. If rows suddenly get wider, the first run after the
+  change uses the old ratio; `jobs/compact.py` is the strict tool.
+- With several partition values in one run (a backfill), the count covers the
+  whole output, so files in the smaller directories come out smaller.
+- Sizing never fails a run: if it cannot estimate, it logs a warning and writes
+  unsized. `--dry-run` sizes from history only, since a sample would write.
+- Not with `coalesce`, `mode="merge"`, or `maxRecordsPerFile` in `options`.
 
 ## Environments
 

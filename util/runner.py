@@ -15,6 +15,7 @@ and plain local paths alike — so there is one code path, not two.
 import argparse
 import json
 import logging
+import math
 import os
 import re
 import subprocess
@@ -73,6 +74,10 @@ class Output:
         # partition directory gets at most this many files instead of one per
         # shuffle partition. None leaves the result's partitioning as it is.
         coalesce: "int | None" = None,
+        # Size files to about this many MB instead: the coalesce count and a
+        # per-file row cap are worked out each run from bytes per row on disk.
+        # Mutually exclusive with coalesce.
+        target_file_mb: "float | None" = None,
     ) -> "None":
         self.path = path
         self.format = format
@@ -82,11 +87,12 @@ class Output:
         self.options = dict(options) if options else {}
         self.manifest = manifest
         self.coalesce = coalesce
+        self.target_file_mb = target_file_mb
 
     def __repr__(self) -> "str":
-        return "Output(path={!r}, format={!r}, mode={!r}, coalesce={!r})".format(
-            self.path, self.format, self.mode, self.coalesce
-        )
+        return (
+            "Output(path={!r}, format={!r}, mode={!r}, coalesce={!r}, target_file_mb={!r})"
+        ).format(self.path, self.format, self.mode, self.coalesce, self.target_file_mb)
 
     def validate(self, job_name: "str") -> "None":
         if self.format not in OUTPUT_FORMATS:
@@ -115,6 +121,24 @@ class Output:
                 # A merge's files are sized by Delta's own rewrite, not by the
                 # source's partitioning, so the setting would do nothing.
                 raise ConfigError(f"{job_name}: coalesce does not apply to mode 'merge'")
+        if self.target_file_mb is not None:
+            target = self.target_file_mb
+            if isinstance(target, bool) or not isinstance(target, (int, float)):
+                raise ConfigError(f"{job_name}: target_file_mb must be a number, got {target!r}")
+            if target <= 0:
+                raise ConfigError(f"{job_name}: target_file_mb must be positive, got {target}")
+            if self.coalesce is not None:
+                raise ConfigError(
+                    f"{job_name}: set coalesce or target_file_mb, not both - "
+                    "target_file_mb works out the coalesce count itself"
+                )
+            if self.mode == "merge":
+                raise ConfigError(f"{job_name}: target_file_mb does not apply to mode 'merge'")
+            if "maxRecordsPerFile" in self.options:
+                raise ConfigError(
+                    f"{job_name}: target_file_mb sets maxRecordsPerFile itself; "
+                    "remove it from options"
+                )
 
 
 class Job:
@@ -316,22 +340,33 @@ def read_inputs(
 # --------------------------------------------------------------------------
 
 
-def write(df: "DataFrame", output: "Output", output_path: "str") -> "None":
-    """Write one output per its format and mode. ``merge`` upserts into Delta."""
+def write(
+    df: "DataFrame", output: "Output", output_path: "str", sizing: "Sizing | None" = None
+) -> "None":
+    """Write one output per its format and mode. ``merge`` upserts into Delta.
+
+    ``sizing``, from :func:`plan_sizing`, replaces ``output.coalesce`` with a
+    count worked out from ``target_file_mb`` and caps the rows in each file.
+    """
     if output.mode == "merge":
         _merge(df, output, output_path)
         return
 
-    if output.coalesce:
+    partitions = sizing.partitions if sizing else output.coalesce
+    if partitions:
         # Narrow, no shuffle: tasks are merged, not rows redistributed. Safe for
         # the upstream SQL because run() caches the result first, so only the
         # write stage runs on the reduced parallelism.
-        df = df.coalesce(output.coalesce)
+        df = df.coalesce(partitions)
     writer = df.write.format(output.format).mode(output.mode)
     if output.partition_by:
         writer = writer.partitionBy(*output.partition_by)
     for key, value in output.options.items():
         writer = writer.option(key, value)
+    if sizing and sizing.max_records:
+        # coalesce merges partitions without balancing them, so one can still
+        # hold more than a file's worth; this splits it rather than overfill.
+        writer = writer.option("maxRecordsPerFile", str(sizing.max_records))
     writer.save(output_path)
 
 
@@ -401,6 +436,13 @@ def _read_text(spark: "SparkSession", path: "str") -> "str | None":
         return str(jvm.org.apache.commons.io.IOUtils.toString(stream, "UTF-8"))
     finally:
         stream.close()
+
+
+def _delete(spark: "SparkSession", path: "str") -> "None":
+    """Remove ``path`` recursively, if it exists."""
+    _, fs, jpath = _fs(spark, path)
+    if fs.exists(jpath) and not fs.delete(jpath, True):
+        raise OSError(f"could not delete {path}")
 
 
 def _write_text(spark: "SparkSession", path: "str", text: "str") -> "None":
@@ -550,6 +592,178 @@ def _key(uri: "str") -> "str":
 
 
 # --------------------------------------------------------------------------
+# File sizing
+# --------------------------------------------------------------------------
+
+# Aim below the target: bytes per row is an estimate, and files vary.
+SIZING_FILL = 0.9
+# Rows written to measure bytes per row when no earlier output exists.
+SIZING_SAMPLE_ROWS = 10000
+# Where that sample goes: under the output, hidden from readers by the "_".
+SIZING_DIR = "_sizing"
+
+
+class Sizing:
+    """How one output's files are sized for this run."""
+
+    def __init__(
+        self,
+        partitions: "int",
+        max_records: "int | None",
+        bytes_per_row: "float",
+        source: "str",
+    ) -> "None":
+        self.partitions = partitions
+        self.max_records = max_records
+        self.bytes_per_row = bytes_per_row
+        self.source = source
+
+    def __repr__(self) -> "str":
+        return "Sizing(partitions={}, max_records={}, bytes_per_row={:.1f}, source={!r})".format(
+            self.partitions, self.max_records, self.bytes_per_row, self.source
+        )
+
+    def as_dict(self) -> "dict[str, Any]":
+        return {
+            "coalesce": self.partitions,
+            "max_records_per_file": self.max_records,
+            "bytes_per_row": round(self.bytes_per_row, 1),
+            "estimated_from": self.source,
+        }
+
+
+def size_files(rows: "int", bytes_per_row: "float", target_file_mb: "float") -> "tuple[int, int]":
+    """``(coalesce count, rows per file)`` that keep files under the target.
+
+    Both aim at SIZING_FILL of the target, so an estimate a little low still
+    lands under it.
+    """
+    target = target_file_mb * 2**20 * SIZING_FILL
+    partitions = max(1, int(math.ceil(rows * bytes_per_row / target)))
+    max_records = max(1, int(target // bytes_per_row))
+    return partitions, max_records
+
+
+def plan_sizing(
+    spark: "SparkSession",
+    df: "DataFrame",
+    output: "Output",
+    output_path: "str",
+    rows: "int",
+    allow_sample: "bool" = True,
+) -> "Sizing | None":
+    """Work out how to write ``output`` so its files come out near ``target_file_mb``.
+
+    Bytes per row on disk comes from, in order: the newest earlier partition's
+    manifest.json; that partition's parquet files (rows from the footers, so no
+    scan); or, failing both, a sample of SIZING_SAMPLE_ROWS rows written under
+    the output and deleted again. ``allow_sample=False`` (a dry run) skips the
+    last, since it writes.
+
+    Call BEFORE the write, like previous_checkpoint: an overwrite deletes the
+    history the estimate is read from. Best effort — anything that goes wrong
+    is logged and the output is written unsized, never failed.
+    """
+    if not output.target_file_mb:
+        return None
+    if rows == 0:
+        return Sizing(1, None, 0.0, "empty result")
+
+    try:
+        estimate = _bytes_per_row_from_history(spark, output, output_path)
+        if estimate is None and allow_sample:
+            estimate = _bytes_per_row_from_sample(spark, df, output, output_path)
+    except Exception as exc:  # noqa: BLE001 - sizing is an optimization, the write is not
+        log.warning("could not size %s - writing it unsized: %s", output_path, exc)
+        return None
+    if estimate is None:
+        return None
+
+    bytes_per_row, source = estimate
+    partitions, max_records = size_files(rows, bytes_per_row, output.target_file_mb)
+    log.info(
+        "sizing %s: rows=%d bytes/row=%.1f (from %s) target=%sMB -> coalesce=%d "
+        "maxRecordsPerFile=%d",
+        output_path,
+        rows,
+        bytes_per_row,
+        source,
+        output.target_file_mb,
+        partitions,
+        max_records,
+    )
+    return Sizing(partitions, max_records, bytes_per_row, source)
+
+
+def _bytes_per_row_from_history(
+    spark: "SparkSession", output: "Output", output_path: "str"
+) -> "tuple[float, str] | None":
+    """Bytes per row in the newest earlier partition that can tell us."""
+    dirs = _subdirs(spark, output_path) if output.partition_by else [output_path]
+    for directory in sorted(dirs, reverse=True)[:_LOOKBACK_PARTITIONS]:
+        raw = _read_text(spark, f"{directory.rstrip('/')}/{MANIFEST_NAME}")
+        if raw:
+            shards = json.loads(raw).get("shards") or []
+            size = sum(int(shard.get("size_bytes") or 0) for shard in shards)
+            count = sum(int(shard.get("row_count") or 0) for shard in shards)
+            if size and count:
+                return size / count, f"manifest in {directory}"
+
+        if output.format == "csv":
+            continue  # counting csv rows means reading every byte of it
+        files = _list_files(spark, directory)
+        if not files:
+            continue
+        # Delta's data files are parquet too; its log is hidden from the listing.
+        count = spark.read.parquet(*[uri for _, uri, _ in files]).count()
+        if count:
+            return sum(size for _, _, size in files) / count, f"files in {directory}"
+    return None
+
+
+def _bytes_per_row_from_sample(
+    spark: "SparkSession", df: "DataFrame", output: "Output", output_path: "str"
+) -> "tuple[float, str] | None":
+    """Write a sample the way the output will be written, and measure it.
+
+    One file, so per-file overhead is counted once over a small sample — which
+    overstates bytes per row slightly, the safe direction.
+    """
+    target = "{}/{}".format(output_path.rstrip("/"), SIZING_DIR)
+    sample = df.limit(SIZING_SAMPLE_ROWS)
+    if output.partition_by:
+        # Partition values live in directory names, not in the files.
+        sample = sample.drop(*output.partition_by)
+    count = sample.count()
+    if not count:
+        return None
+
+    fmt = "parquet" if output.format == "delta" else output.format
+    writer = sample.coalesce(1).write.format(fmt).mode("overwrite")
+    for key, value in output.options.items():
+        writer = writer.option(key, value)
+    try:
+        writer.save(target)
+        total = sum(size for _, _, size in _list_files(spark, target))
+    finally:
+        _delete(spark, target)
+    if not total:
+        return None
+    return total / count, f"a sample of {count} rows"
+
+
+def _layout(output: "Output", sizing: "Sizing | None") -> "str":
+    """The file-layout part of a 'wrote ...' log line."""
+    if sizing:
+        return ", target_file_mb={} -> coalesce={}".format(output.target_file_mb, sizing.partitions)
+    if output.target_file_mb:
+        return ", target_file_mb={} (unsized)".format(output.target_file_mb)
+    if output.coalesce:
+        return f", coalesce={output.coalesce}"
+    return ""
+
+
+# --------------------------------------------------------------------------
 # Failure reporting
 # --------------------------------------------------------------------------
 
@@ -682,13 +896,19 @@ def run(
 
         if dry_run:
             for output, path in zip(job.outputs, paths):
+                # History only: measuring a sample would write.
+                sizing = plan_sizing(
+                    spark, result, output, path, metrics["output_rows"], allow_sample=False
+                )
                 log.info(
                     "would write %s as %s (mode=%s%s)",
                     path,
                     output.format,
                     output.mode,
-                    f", coalesce={output.coalesce}" if output.coalesce else "",
+                    _layout(output, sizing),
                 )
+                if output.target_file_mb and sizing is None:
+                    log.info("  no earlier output to size from; a real run measures a sample")
             result.explain(mode="formatted")
             return metrics
 
@@ -705,14 +925,19 @@ def run(
                     previous_checkpoint(spark, output, path, settings) if output.manifest else None
                 )
 
-                write(result, output, path)
+                # Also before the write, for the same reason: the estimate is
+                # read from the partitions an overwrite would delete.
+                sizing = plan_sizing(spark, result, output, path, metrics["output_rows"])
+                write(result, output, path, sizing)
                 log.info(
                     "wrote %s (%s, mode=%s%s)",
                     path,
                     output.format,
                     output.mode,
-                    f", coalesce={output.coalesce}" if output.coalesce else "",
+                    _layout(output, sizing),
                 )
+                if sizing:
+                    metrics.setdefault("sizing", {})[path] = sizing.as_dict()
 
                 if output.manifest:
                     manifests += write_manifests(
