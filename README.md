@@ -76,7 +76,8 @@ file, then the process environment.
 ### Inputs: files and Hive tables
 
 An input is either a **file source** or a **metastore table**. A job can mix
-both — `jobs/customer.py` joins a Hive table to parquet files on HDFS.
+both. `jobs/customer.py` reads the newest dated `entry_snapshot_yyyyMMdd`
+folder.
 
 ```python
 inputs={
@@ -99,6 +100,24 @@ Each entry needs **exactly one** of `path` or `table`; declaring both, or
 neither, fails validation before Spark starts. `format` and `options` apply
 only to file sources — passing them alongside `table` is rejected rather than
 silently ignored, since the metastore already describes the table.
+
+#### The latest dated folder
+
+When a source lands as one folder per day with the date in its name, add
+`latest`, a regex whose one group captures the `yyyyMMdd` date:
+
+```python
+SNAPSHOT_ROOT = "${RAW_ROOT}/customers/"
+SNAPSHOT_NAME = re.compile(r"^snapshot_(\d{8})$")
+
+"customers": {"path": SNAPSHOT_ROOT, "latest": SNAPSHOT_NAME, "format": "parquet"},
+```
+
+The runner lists the folders under `path` and reads the newest one that
+matches, holds a `_SUCCESS` marker (so a folder still being written is passed
+over), and is dated **on or before `--run-date`** (so a rerun reads the same
+folder it read the first time). The pick is logged; if nothing qualifies, the
+read stage fails (exit code 21).
 
 A job with any table input gets `enableHiveSupport()` automatically. The
 metastore connection itself comes from the cluster's `hive-site.xml`; set
@@ -237,6 +256,16 @@ the same key from the file, so a secret manager or CI injects them at run time:
 DB_PASSWORD=... python -m jobs.customer --env prod --run-date 2026-06-28
 ```
 
+`submit.sh` does this for `API_KEY` from Vault when `VAULT_SECRET_PATH` is
+set (with `VAULT_ADDR` and `VAULT_TOKEN`; `VAULT_KEY_FIELD` defaults to
+`data.passwod`, for a response shaped `{"data": {"passwod": "..."}}`). The job reads it as `${API_KEY}` or
+`settings.get("API_KEY")`.
+
+```bash
+VAULT_ADDR=https://vault:8200 VAULT_TOKEN=... \
+VAULT_SECRET_PATH=secret/data/etl/prod ./submit.sh customer prod
+```
+
 Only keys the file declares can be overridden this way — an unrelated exported
 shell variable never leaks into the config.
 
@@ -256,16 +285,6 @@ With `manifest=True`, each partition directory the run produced gets:
      "size_bytes": 41500000, "row_count": 20}
   ]
 }
-`submit.sh` does this for `API_KEY` from Vault when `VAULT_SECRET_PATH` is
-set (with `VAULT_ADDR` and `VAULT_TOKEN`; `VAULT_KEY_FIELD` defaults to
-`data.passwod`, for a response shaped `{"data": {"passwod": "..."}}`). The job reads it as `${API_KEY}` or
-`settings.get("API_KEY")`.
-
-```bash
-VAULT_ADDR=https://vault:8200 VAULT_TOKEN=... \
-VAULT_SECRET_PATH=secret/data/etl/prod ./submit.sh customer prod
-```
-
 ```
 
 `checkpoint_from` is read from the newest prior partition's manifest;

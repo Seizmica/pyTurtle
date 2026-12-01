@@ -197,6 +197,8 @@ class Job:
                     f"{self.name}: input '{view}' is a table, so 'format' and 'options' "
                     "do not apply - the metastore describes it"
                 )
+            if "latest" in spec:
+                _validate_latest(f"{self.name}: input '{view}'", spec)
 
     def reads_hive(self) -> "bool":
         """Whether any input is a metastore table, so the session needs Hive."""
@@ -308,9 +310,12 @@ def load_source(
 
     if "table" in spec:
         table = settings.resolve(spec["table"], **params)
+        log.info("reading table %s", table)
         return spark.table(table), f"table {table}"
 
     path = settings.resolve(spec["path"], **params)
+    if "latest" in spec:
+        path = latest_folder(spark, path, spec["latest"], params.get("run_date"))
     reader = spark.read.format(_fmt(source, job))
     for key, value in (spec.get("options") or {}).items():
         # Option values carry the same ${TOKEN}s a path does — `basePath` is a
@@ -319,7 +324,99 @@ def load_source(
         if isinstance(value, str):
             value = settings.resolve(value, **params)
         reader = reader.option(key, value)
+    # Logged before the load, so a failing read (UNABLE_TO_INFER_SCHEMA,
+    # PATH_NOT_FOUND) still shows which path it was given.
+    log.info("reading %s from %s", _fmt(source, job), path)
     return reader.load(path), path
+
+
+# --------------------------------------------------------------------------
+# Latest dated folder
+# --------------------------------------------------------------------------
+
+# Written last by Spark/Hadoop writers; a folder without it is still being written.
+SUCCESS_MARKER = "_SUCCESS"
+
+
+def _validate_latest(where: "str", spec: "dict[str, Any]") -> "None":
+    if "path" not in spec:
+        raise ConfigError(f"{where}: 'latest' needs a 'path' to list folders under")
+    pattern = spec["latest"]
+    try:
+        groups = re.compile(pattern).groups
+    except (TypeError, re.error):
+        groups = None
+    if groups != 1:
+        raise ConfigError(
+            f"{where}: 'latest' must be a regex with exactly one group capturing the "
+            f"yyyyMMdd date, e.g. r'^snapshot_(\\d{{8}})$', got {pattern!r}"
+        )
+
+
+def pick_latest(names: "list[str]", pattern: "Any", run_date: "str | None" = None) -> "str | None":
+    """The newest name matching ``pattern`` whose date is on or before ``run_date``.
+
+    ``pattern`` is a regex (string or compiled) whose one group captures a
+    yyyyMMdd date. Names that do not match, or whose digits are not a real
+    date, are ignored. yyyyMMdd strings sort in date order, so comparing them as
+    text is enough. Capping at the run date keeps reruns reproducible: rerunning
+    an old date reads the folder it read the first time.
+    """
+    shape = re.compile(pattern)
+    cap = run_date.replace("-", "") if run_date else None
+    eligible = []
+    for name in names:
+        found = shape.match(name)
+        if not found:
+            continue
+        stamp = found.group(1)
+        try:
+            datetime.strptime(stamp, "%Y%m%d")
+        except ValueError:
+            continue
+        if len(stamp) == 8 and (cap is None or stamp <= cap):
+            eligible.append((stamp, name))
+    return max(eligible)[1] if eligible else None
+
+
+def _complete_folders(spark: "SparkSession", directory: "str") -> "list[str]":
+    """Names of the folders under ``directory`` that hold a ``_SUCCESS`` marker.
+
+    Without the marker check, a folder still being written would be the newest
+    name and the job would read it half-done. Names starting with ``_`` or ``.``
+    are temporary or hidden writes and are skipped too.
+    """
+    jvm, fs, jpath = _fs(spark, directory)
+    if not fs.exists(jpath):
+        return []
+    names = []
+    for status in fs.listStatus(jpath):
+        name = str(status.getPath().getName())
+        if not status.isDirectory() or _is_hidden(name):
+            continue
+        if fs.exists(jvm.org.apache.hadoop.fs.Path(status.getPath(), SUCCESS_MARKER)):
+            names.append(name)
+        else:
+            log.info("skipping %s/%s - no %s yet", directory.rstrip("/"), name, SUCCESS_MARKER)
+    return names
+
+
+def latest_folder(
+    spark: "SparkSession", directory: "str", pattern: "Any", run_date: "str | None"
+) -> "str":
+    """The full path of the newest complete dated folder under ``directory``."""
+    names = _complete_folders(spark, directory)
+    name = pick_latest(names, pattern, run_date)
+    if name is None:
+        bound = f" on or before {run_date}" if run_date else ""
+        raise FileNotFoundError(
+            f"no complete folder (with {SUCCESS_MARKER}) matching "
+            f"{getattr(pattern, 'pattern', pattern)!r}{bound} under {directory} "
+            f"({len(names)} complete folder(s) there)"
+        )
+    path = f"{directory.rstrip('/')}/{name}/"
+    log.info("latest folder under %s -> %s", directory, name)
+    return path
 
 
 def read_inputs(

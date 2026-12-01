@@ -4,7 +4,7 @@ import runpy
 
 import pytest
 
-from jobs.customer import CUSTOMER
+from jobs.customer import CUSTOMER, SNAPSHOT_NAME
 from util.config import Settings
 
 RUN_DATE = "2026-06-28"
@@ -14,17 +14,12 @@ def test_customer_is_valid():
     CUSTOMER.validate()
 
 
-def test_customer_reads_a_hive_table_and_hdfs_files():
-    assert CUSTOMER.reads_hive() is True
-    assert CUSTOMER.inputs["customers"] == {"table": "i_db.i_customers"}
-    assert "path" in CUSTOMER.inputs["orders"]
-
-
-def test_customer_orders_input_is_parquet_with_merged_schema():
-    orders = CUSTOMER.inputs["orders"]
-
-    assert orders["format"] == "parquet"
-    assert orders["options"] == {"mergeSchema": "true"}
+def test_customer_reads_only_the_snapshot_folders():
+    assert CUSTOMER.reads_hive() is False
+    # The parent folder; the run swaps in the newest snapshot under it.
+    assert CUSTOMER.inputs["customers"]["path"] == "${RAW_ROOT}/customers/"
+    assert CUSTOMER.inputs["customers"]["format"] == "parquet"
+    assert list(CUSTOMER.inputs) == ["customers"]
 
 
 def test_customer_writes_parquet_and_csv_to_separate_paths():
@@ -63,6 +58,22 @@ def test_customer_sql_renders_run_date():
 
     assert f"'{RUN_DATE}'" in rendered
     assert "${" not in rendered
+
+
+def test_customer_reads_the_latest_snapshot_folder():
+    from util.runner import pick_latest
+
+    spec = CUSTOMER.inputs["customers"]
+    assert spec["latest"] is SNAPSHOT_NAME
+    # The declared pattern picks the newest real snapshot date.
+    names = [
+        "entry_snapshot_20261030",
+        "entry_snapshot_20261129",
+        "entry_snapshot_20261201",  # after the run date
+        "entry_snapshot_20261341",  # not a date
+        "snapshot_20261130",  # missing the entry_ prefix
+    ]
+    assert pick_latest(names, spec["latest"], "2026-11-30") == "entry_snapshot_20261129"
 
 
 @pytest.mark.filterwarnings("ignore::RuntimeWarning")  # runpy re-executes an imported module

@@ -4,8 +4,19 @@
     python -m jobs.customer --env prod --run-date 2026-06-28 --dry-run
     python -m jobs.customer --env dev        # run date defaults to today
 
+The customer source lands as one folder per day, named with the date:
+
+    ${RAW_ROOT}/customers/entry_snapshot_20261030/
+    ${RAW_ROOT}/customers/entry_snapshot_20261129/
+
+Each run reads the newest complete snapshot (one holding _SUCCESS) dated on or
+before --run-date, so rerunning an old date reads the snapshot it read the
+first time.
+
 Owner: data-eng@company.com
 """
+
+import re
 
 from util.runner import Job, Output, main
 
@@ -14,21 +25,20 @@ SQL = """
 SELECT
     customer_id,
     '${run_date}'                AS run_date
-FROM i_db.i_customers
+FROM customers
 """
+
+# The folder holding the daily snapshots, and how each one is named.
+SNAPSHOT_ROOT = "${RAW_ROOT}/customers/"
+SNAPSHOT_NAME = re.compile(r"^entry_snapshot_(\d{8})$")
 
 CUSTOMER = Job(
     name="customer",
     sql=SQL,
     inputs={
-        # A Hive metastore table: the catalog knows its location and format.
-        "customers": {"table": "i_db.i_customers"},
-        # Files on HDFS: read with the DataFrameReader.
-        "orders": {
-            "path": "${RAW_ROOT}/orders/",
-            "format": "parquet",
-            "options": {"mergeSchema": "true"},
-        },
+        # Daily snapshot folders: the runner reads the newest complete folder
+        # under SNAPSHOT_ROOT whose name matches SNAPSHOT_NAME.
+        "customers": {"path": SNAPSHOT_ROOT, "latest": SNAPSHOT_NAME, "format": "parquet"},
     },
     outputs=[
         # Curated parquet for downstream jobs.

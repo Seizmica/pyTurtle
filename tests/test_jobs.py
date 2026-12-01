@@ -4,6 +4,9 @@
 and validated without a JVM.
 """
 
+import re
+import types
+
 import pytest
 
 from jobs.customer import CUSTOMER
@@ -245,11 +248,7 @@ def test_format_and_options_are_rejected_on_a_table():
 # Inputs a job declares but its SQL does not read. Each one is still loaded and
 # counted on every run, so this list should stay short and each entry should say
 # why it is kept.
-UNUSED_INPUTS = {
-    # customer reads i_db.i_customers directly; orders is kept declared while
-    # the feed is narrowed down, at the cost of one full scan per run.
-    ("customer", "orders"),
-}
+UNUSED_INPUTS = set()
 
 
 def test_sql_references_only_declared_views():
@@ -341,3 +340,189 @@ def test_non_string_option_values_pass_through_untouched():
     load_source(spark, _job(inputs={"x": source}), settings, source)
 
     assert spark.read.options == {"mergeSchema": True, "maxRecords": 10}
+
+
+# --- latest dated folder -------------------------------------------------
+
+SNAPSHOT = re.compile(r"^snapshot_(\d{8})$")
+SNAPSHOTS = [
+    "snapshot_20261030",
+    "snapshot_20261106",
+    "snapshot_20261102",
+    "snapshot_20261201",  # after the run date used below
+    "snapshot_20261341",  # 8 digits, but not a date
+    "snapshot_latest",
+    "other_20261120",
+]
+
+
+def test_pick_latest_takes_the_newest_on_or_before_the_run_date():
+    from util.runner import pick_latest
+
+    assert pick_latest(SNAPSHOTS, SNAPSHOT, "2026-11-30") == "snapshot_20261106"
+    # The run date itself counts.
+    assert pick_latest(SNAPSHOTS, SNAPSHOT, "2026-11-06") == "snapshot_20261106"
+    assert pick_latest(SNAPSHOTS, SNAPSHOT, "2026-11-05") == "snapshot_20261102"
+
+
+def test_pick_latest_accepts_a_pattern_string_and_no_run_date():
+    from util.runner import pick_latest
+
+    assert pick_latest(SNAPSHOTS, r"^snapshot_(\d{8})$") == "snapshot_20261201"
+
+
+def test_pick_latest_returns_none_when_nothing_qualifies():
+    from util.runner import pick_latest
+
+    assert pick_latest(SNAPSHOTS, SNAPSHOT, "2026-01-01") is None
+    assert pick_latest([], SNAPSHOT, "2026-11-30") is None
+
+
+@pytest.mark.parametrize(
+    "spec",
+    [
+        {"table": "db.t", "latest": SNAPSHOT},
+        {"path": "/raw/c/", "latest": r"^snapshot_\d{8}$"},  # no group
+        {"path": "/raw/c/", "latest": r"^(s)_(\d{8})$"},  # two groups
+        {"path": "/raw/c/", "latest": "snapshot_("},  # not a regex
+        {"path": "/raw/c/", "latest": 8},
+    ],
+)
+def test_latest_is_validated(spec):
+    with pytest.raises(ConfigError, match="'latest'"):
+        _job(inputs={"customers": spec}).validate()
+
+
+class _HadoopPath:
+    """Just enough of org.apache.hadoop.fs.Path: Path(str) and Path(parent, child)."""
+
+    def __init__(self, parent, child=None):
+        # Hadoop normalizes away a trailing slash.
+        self.uri = parent.rstrip("/") if child is None else "{}/{}".format(parent.uri, child)
+
+    def getName(self):
+        return self.uri.rsplit("/", 1)[-1]
+
+    def getFileSystem(self, conf):
+        return _HadoopFs.current
+
+
+class _Status:
+    def __init__(self, uri, directory):
+        self._path, self._directory = _HadoopPath(uri), directory
+
+    def getPath(self):
+        return self._path
+
+    def isDirectory(self):
+        return self._directory
+
+
+class _HadoopFs:
+    current = None
+
+    def __init__(self, dirs, files):
+        self.dirs, self.files = set(dirs), set(files)
+
+    def exists(self, path):
+        return path.uri in self.dirs or path.uri in self.files
+
+    def listStatus(self, path):
+        prefix = path.uri + "/"
+        children = [u for u in self.dirs | self.files if u.startswith(prefix)]
+        return [_Status(u, u in self.dirs) for u in sorted(children) if "/" not in u[len(prefix) :]]
+
+
+class _JvmSpark(_FakeSpark):
+    """_FakeSpark plus a fake JVM whose Hadoop filesystem is ``fs``."""
+
+    def __init__(self, fs):
+        super().__init__()
+        _HadoopFs.current = fs
+        hadoop = types.SimpleNamespace(fs=types.SimpleNamespace(Path=_HadoopPath))
+        apache = types.SimpleNamespace(hadoop=hadoop)
+        self._jvm = types.SimpleNamespace(org=types.SimpleNamespace(apache=apache))
+        self._jsc = types.SimpleNamespace(hadoopConfiguration=lambda: None)
+
+
+ROOT = "hdfs://nn/raw/customers"
+
+
+def _snapshot_fs():
+    return _HadoopFs(
+        dirs=[
+            ROOT,
+            ROOT + "/snapshot_20261030",
+            ROOT + "/snapshot_20261106",
+            ROOT + "/snapshot_20261130",  # still being written: no marker
+            ROOT + "/snapshot_20261201",  # complete, but after the run date
+            ROOT + "/_temporary",
+        ],
+        files=[
+            ROOT + "/snapshot_20261030/_SUCCESS",
+            ROOT + "/snapshot_20261106/_SUCCESS",
+            ROOT + "/snapshot_20261130/part-00000.parquet",
+            ROOT + "/snapshot_20261201/_SUCCESS",
+            ROOT + "/_temporary/_SUCCESS",
+            ROOT + "/readme_20261120",  # a file, not a folder
+        ],
+    )
+
+
+def test_only_complete_folders_are_listed():
+    from util.runner import _complete_folders
+
+    names = _complete_folders(_JvmSpark(_snapshot_fs()), ROOT + "/")
+
+    assert sorted(names) == ["snapshot_20261030", "snapshot_20261106", "snapshot_20261201"]
+
+
+def test_load_source_reads_the_newest_complete_folder(monkeypatch):
+    from util.runner import load_source
+
+    settings = Settings(environment="dev", values={"RAW_ROOT": "hdfs://nn/raw"})
+    source = {"path": "${RAW_ROOT}/customers/", "latest": SNAPSHOT, "format": "parquet"}
+    spark = _JvmSpark(_snapshot_fs())
+
+    _df, described = load_source(
+        spark, _job(inputs={"customers": source}), settings, source, run_date="2026-11-30"
+    )
+
+    # 20261130 is newer but unfinished; 20261201 is after the run date.
+    assert spark.read.loaded == ROOT + "/snapshot_20261106/"
+    assert described == ROOT + "/snapshot_20261106/"
+
+
+def test_no_qualifying_folder_is_a_clear_error():
+    from util.runner import load_source
+
+    settings = Settings(environment="dev", values={})
+    source = {"path": ROOT + "/", "latest": SNAPSHOT}
+
+    with pytest.raises(FileNotFoundError, match="on or before 2026-01-01 under hdfs://nn/raw/"):
+        load_source(
+            _JvmSpark(_snapshot_fs()),
+            _job(inputs={"c": source}),
+            settings,
+            source,
+            run_date="2026-01-01",
+        )
+
+
+def test_the_path_is_logged_before_the_read(caplog):
+    """A read that fails inside load() must still have named its path."""
+    from util.runner import load_source
+
+    class _FailingReader(_FakeReader):
+        def load(self, path):
+            raise RuntimeError("UNABLE_TO_INFER_SCHEMA")
+
+    spark = _FakeSpark()
+    spark.read = _FailingReader()
+    settings = Settings(environment="dev", values={"RAW_ROOT": "hdfs://nn/raw"})
+    source = {"path": "${RAW_ROOT}/orders/", "format": "parquet"}
+
+    with caplog.at_level("INFO", logger="etl"), pytest.raises(RuntimeError):
+        load_source(spark, _job(inputs={"orders": source}), settings, source)
+
+    assert "reading parquet from hdfs://nn/raw/orders/" in caplog.text
