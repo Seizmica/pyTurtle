@@ -248,8 +248,8 @@ def build_spark(job: "Job", settings: "Settings") -> "SparkSession":
         # far from the cause, as a -D that simply never took effect.
         log.warning(
             "SPARK_CONF.spark.driver.extraJavaOptions has no effect on an already-started "
-            "driver JVM; pass it at submission instead (DRIVER_JAVA_OPTIONS in submit.sh, "
-            "or --driver-java-options)"
+            "driver JVM; pass it at submission instead (--driver-java-options, "
+            "via SPARK_SUBMIT_ARGS for submit.sh)"
         )
 
     if job.uses_delta():

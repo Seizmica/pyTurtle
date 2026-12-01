@@ -256,6 +256,16 @@ With `manifest=True`, each partition directory the run produced gets:
      "size_bytes": 41500000, "row_count": 20}
   ]
 }
+`submit.sh` does this for `API_KEY` from Vault when `VAULT_SECRET_PATH` is
+set (with `VAULT_ADDR` and `VAULT_TOKEN`; `VAULT_KEY_FIELD` defaults to
+`data.passwod`, for a response shaped `{"data": {"passwod": "..."}}`). The job reads it as `${API_KEY}` or
+`settings.get("API_KEY")`.
+
+```bash
+VAULT_ADDR=https://vault:8200 VAULT_TOKEN=... \
+VAULT_SECRET_PATH=secret/data/etl/prod ./submit.sh customer prod
+```
+
 ```
 
 `checkpoint_from` is read from the newest prior partition's manifest;
@@ -311,8 +321,10 @@ is pinned to 3.6. Loading a `.env`, validating a job and the non-Spark tests all
 run there. The Spark job itself needs a newer interpreter, since PySpark 3.4+
 needs 3.7+. `submit.sh` submits in **client mode**, so the driver runs on the
 submitting machine under `DRIVER_PYTHON` and the executors run on the cluster
-under `CLUSTER_PYTHON`. Both must be the same minor version, and `submit.sh`
-refuses to submit if `DRIVER_PYTHON` cannot import pyspark. In practice that means no
+under `CLUSTER_PYTHON`. Both must be the same minor version. Any other
+spark-submit flag (`--jars`, `--keytab`, `--conf`, ...) goes in
+`SPARK_SUBMIT_ARGS`. A run's output also goes to
+`logs/<job>-<env>-<timestamp>.log` (set `LOG_DIR` to move it). In practice that means no
 `from __future__ import annotations`, no `dataclasses`, and quoted signature
 annotations. `tests/test_py36_compat.py` fails the build if any of that slips.
 

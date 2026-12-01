@@ -23,3 +23,6 @@ derby.log
 .idea/
 .vscode/
 .DS_Store
+
+# submit.sh run logs
+logs/

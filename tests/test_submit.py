@@ -8,6 +8,7 @@ import os
 import shutil
 import stat
 import subprocess
+import sys
 
 import pytest
 
@@ -41,11 +42,20 @@ class _Submit:
             'echo "' + ENV_MARKER + '"\n'
             'echo "PYSPARK_DRIVER_PYTHON=$PYSPARK_DRIVER_PYTHON"\n'
             'echo "ETL_CONFIG_ROOT=$ETL_CONFIG_ROOT"\n'
-            'echo "SPARK_MASTER=$SPARK_MASTER"',
+            'echo "SPARK_MASTER=$SPARK_MASTER"\n'
+            'echo "API_KEY=${API_KEY-<unset>}"',
         )
         _stub(self.bin_dir / "zip", "exit 0")
-        # Stands in for an interpreter that can import pyspark.
-        _stub(self.bin_dir / "driver-python", "exit 0")
+        # Fake Vault: answers only when the token arrives on stdin, as curl's
+        # -K config, and fails like `curl --fail` otherwise.
+        _stub(
+            self.bin_dir / "curl",
+            'grep -q "X-Vault-Token: $EXPECT_TOKEN" || { echo "curl: (22) 403" >&2; exit 22; }\n'
+            'echo "$*" > "' + str(tmp_path / "curl-args") + '"\n'
+            'printf "%s" "$FAKE_VAULT_RESPONSE"',
+        )
+        self.curl_args = tmp_path / "curl-args"
+        self.log_dir = tmp_path / "logs"
 
     def raw(self, *args, **env):
         merged = dict(os.environ)
@@ -53,6 +63,7 @@ class _Submit:
             SPARK_HOME=str(self.spark_home),
             PATH="{}{}{}".format(self.bin_dir, os.pathsep, os.environ["PATH"]),
             DRIVER_PYTHON="driver-python",
+            LOG_DIR=str(self.log_dir),
         )
         merged.update(env)
         return subprocess.run(
@@ -133,28 +144,102 @@ def test_the_executors_get_cluster_python(submit):
     assert "spark.executorEnv.PYSPARK_PYTHON=/usr/bin/python3.11" in argv
 
 
-def test_a_driver_python_that_cannot_import_pyspark_is_refused(submit):
-    _stub(submit.bin_dir / "old-python", 'echo "Python 3.6.8"; exit 1')
+def test_spark_submit_args_are_passed_before_the_job(submit):
+    argv, _ = submit.submitted(
+        "customer", "dev", SPARK_SUBMIT_ARGS="--jars /opt/delta.jar --conf spark.x=1"
+    )
 
-    result = submit.raw("customer", "dev", DRIVER_PYTHON="old-python")
+    job = argv.index("jobs/customer.py")
+    assert argv[:job][-4:] == ["--jars", "/opt/delta.jar", "--conf", "spark.x=1"]
+
+
+# --- API key from Vault --------------------------------------------------
+
+RESPONSE = '{"data": {"passwod": "s3cret"}}'
+
+
+def _vault(**env):
+    base = {
+        "DRIVER_PYTHON": sys.executable,
+        "VAULT_ADDR": "https://vault.example:8200/",
+        "VAULT_TOKEN": "tok-123",
+        "EXPECT_TOKEN": "tok-123",
+        "VAULT_SECRET_PATH": "secret/data/etl/prod",
+        "FAKE_VAULT_RESPONSE": RESPONSE,
+    }
+    base.update(env)
+    return base
+
+
+def test_without_a_vault_path_no_key_is_fetched(submit):
+    _, env = submit.submitted("customer", "dev")
+
+    assert "API_KEY=<unset>" in env
+    assert not submit.curl_args.exists()
+
+
+def test_the_api_key_is_read_from_vault_and_exported_to_the_driver(submit):
+    argv, env = submit.submitted("customer", "dev", **_vault())
+
+    assert "API_KEY=s3cret" in env
+    # Never on a command line, where `ps` would show it.
+    assert not [a for a in argv if "s3cret" in a]
+    curl_args = submit.curl_args.read_text(encoding="utf-8")
+    assert "https://vault.example:8200/v1/secret/data/etl/prod" in curl_args
+    assert "tok-123" not in curl_args
+
+
+def test_the_key_field_can_be_chosen(submit):
+    _, env = submit.submitted(
+        "customer",
+        "dev",
+        **_vault(FAKE_VAULT_RESPONSE='{"data": {"token": "abc"}}', VAULT_KEY_FIELD="data.token"),
+    )
+
+    assert "API_KEY=abc" in env
+
+
+@pytest.mark.parametrize(
+    "env",
+    [
+        {"FAKE_VAULT_RESPONSE": '{"data": {}}'},
+        {"FAKE_VAULT_RESPONSE": "<html>proxy error</html>"},
+        {"EXPECT_TOKEN": "a-different-token"},
+    ],
+    ids=["missing-field", "not-json", "rejected"],
+)
+def test_a_failed_vault_read_stops_the_submit(submit, env):
+    result = submit.raw("customer", "dev", **_vault(**env))
 
     assert result.returncode == 2
-    assert "cannot import the pyspark" in result.stderr
+    assert "could not read the API key from Vault" in result.stderr
     assert "jobs/customer.py" not in result.stdout
 
 
-def test_the_truststore_is_read_locally_by_the_driver_and_shipped_to_executors(submit, tmp_path):
-    store = tmp_path / "certs" / "cacerts"
-    store.parent.mkdir()
-    store.write_bytes(b"")
+def test_vault_settings_are_required_together(submit):
+    result = submit.raw("customer", "dev", **_vault(VAULT_TOKEN=""))
 
-    argv, _ = submit.submitted("customer", "dev", TRUSTSTORE=str(store))
+    assert result.returncode != 0
+    assert "VAULT_TOKEN is required" in result.stderr
 
-    assert argv[argv.index("--files") + 1] == str(store)
-    driver = [a for a in argv if a.startswith("spark.driver.extraJavaOptions=")]
-    assert driver == [
-        "spark.driver.extraJavaOptions=-Djavax.net.ssl.trustStore={}".format(
-            os.path.realpath(str(store))
-        )
-    ]
-    assert "spark.executor.extraJavaOptions=-Djavax.net.ssl.trustStore=cacerts" in argv
+
+# --- log file ------------------------------------------------------------
+
+
+def test_output_is_also_written_to_a_log_file(submit):
+    argv, _ = submit.submitted("customer", "dev", "2026-06-28")
+
+    (log,) = submit.log_dir.glob("customer-dev-*.log")
+    logged = log.read_text(encoding="utf-8").splitlines()
+    # The log holds what the terminal got: here, the stub's argv.
+    assert logged[: len(argv)] == argv
+
+
+def test_the_job_exit_code_still_reaches_the_caller(submit):
+    _stub(submit.spark_home / "bin" / "spark-submit", 'echo "failing"; exit 3')
+
+    result = submit.raw("customer", "dev")
+
+    assert result.returncode == 3
+    (log,) = submit.log_dir.glob("customer-dev-*.log")
+    assert "failing" in log.read_text(encoding="utf-8")
