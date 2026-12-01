@@ -408,14 +408,21 @@ class _HadoopPath:
 
 
 class _Status:
+    """Like HDFS's non-public FileStatus subclasses: py4j cannot call methods on them."""
+
     def __init__(self, uri, directory):
-        self._path, self._directory = _HadoopPath(uri), directory
+        self.uri, self.directory = uri, directory
 
     def getPath(self):
-        return self._path
+        raise RuntimeError("Method getPath([]) does not exist")
 
     def isDirectory(self):
-        return self._directory
+        raise RuntimeError("Method isDirectory([]) does not exist")
+
+
+def _stat2paths(statuses):
+    """FileUtil.stat2Paths: unwraps the statuses on the Java side."""
+    return [_HadoopPath(status.uri) for status in statuses]
 
 
 class _HadoopFs:
@@ -426,6 +433,9 @@ class _HadoopFs:
 
     def exists(self, path):
         return path.uri in self.dirs or path.uri in self.files
+
+    def isDirectory(self, path):
+        return path.uri in self.dirs
 
     def listStatus(self, path):
         prefix = path.uri + "/"
@@ -439,7 +449,10 @@ class _JvmSpark(_FakeSpark):
     def __init__(self, fs):
         super().__init__()
         _HadoopFs.current = fs
-        hadoop = types.SimpleNamespace(fs=types.SimpleNamespace(Path=_HadoopPath))
+        file_util = types.SimpleNamespace(stat2Paths=_stat2paths)
+        hadoop = types.SimpleNamespace(
+            fs=types.SimpleNamespace(Path=_HadoopPath, FileUtil=file_util)
+        )
         apache = types.SimpleNamespace(hadoop=hadoop)
         self._jvm = types.SimpleNamespace(org=types.SimpleNamespace(apache=apache))
         self._jsc = types.SimpleNamespace(hadoopConfiguration=lambda: None)
@@ -526,3 +539,14 @@ def test_the_path_is_logged_before_the_read(caplog):
         load_source(spark, _job(inputs={"orders": source}), settings, source)
 
     assert "reading parquet from hdfs://nn/raw/orders/" in caplog.text
+
+
+def test_subdirs_lists_folders_without_touching_file_statuses():
+    from util.runner import _subdirs
+
+    assert _subdirs(_JvmSpark(_snapshot_fs()), ROOT) == [
+        ROOT + "/snapshot_20261030",
+        ROOT + "/snapshot_20261106",
+        ROOT + "/snapshot_20261130",
+        ROOT + "/snapshot_20261201",
+    ]

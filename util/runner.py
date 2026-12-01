@@ -390,13 +390,14 @@ def _complete_folders(spark: "SparkSession", directory: "str") -> "list[str]":
     if not fs.exists(jpath):
         return []
     names = []
-    for status in fs.listStatus(jpath):
-        name = str(status.getPath().getName())
-        if not status.isDirectory() or _is_hidden(name):
+    for child in _child_paths(jvm, fs, jpath):
+        name = str(child.getName())
+        if _is_hidden(name):
             continue
-        if fs.exists(jvm.org.apache.hadoop.fs.Path(status.getPath(), SUCCESS_MARKER)):
+        # Only a folder can hold name/_SUCCESS, so this is the folder test too.
+        if fs.exists(jvm.org.apache.hadoop.fs.Path(child, SUCCESS_MARKER)):
             names.append(name)
-        else:
+        elif fs.isDirectory(child):
             log.info("skipping %s/%s - no %s yet", directory.rstrip("/"), name, SUCCESS_MARKER)
     return names
 
@@ -551,14 +552,26 @@ def _write_text(spark: "SparkSession", path: "str", text: "str") -> "None":
         stream.close()
 
 
+def _child_paths(jvm: "Any", fs: "Any", jpath: "Any") -> "list[Any]":
+    """The entries directly under ``jpath``, as public ``Path`` objects.
+
+    Never call methods on what ``listStatus`` returns: on HDFS (Hadoop 3) those
+    are non-public FileStatus subclasses such as HdfsNamedFileStatus, and py4j
+    cannot call even their inherited public methods - it fails with "Method
+    getPath([]) does not exist". ``FileUtil.stat2Paths`` does the unwrapping on
+    the Java side and hands back plain Paths.
+    """
+    return list(jvm.org.apache.hadoop.fs.FileUtil.stat2Paths(fs.listStatus(jpath)))
+
+
 def _subdirs(spark: "SparkSession", directory: "str") -> "list[str]":
-    _, fs, jpath = _fs(spark, directory)
+    jvm, fs, jpath = _fs(spark, directory)
     if not fs.exists(jpath):
         return []
     return sorted(
-        f"{directory.rstrip('/')}/{status.getPath().getName()}"
-        for status in fs.listStatus(jpath)
-        if status.isDirectory() and not _is_hidden(str(status.getPath().getName()))
+        f"{directory.rstrip('/')}/{child.getName()}"
+        for child in _child_paths(jvm, fs, jpath)
+        if not _is_hidden(str(child.getName())) and fs.isDirectory(child)
     )
 
 
